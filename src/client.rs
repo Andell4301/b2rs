@@ -392,7 +392,7 @@ impl B2Client {
         self.get_json("b2_list_keys", &query).await
     }
 
-    pub fn iter_keys(&self, page_size: i32) -> impl Stream<Item = B2Result<ApplicationKey>> + '_ {
+    pub fn iter_keys(&self, page_size: i32) -> impl Stream<Item = B2Result<ApplicationKey>> {
         try_stream! {
             let mut start_id: Option<String> = None;
             loop {
