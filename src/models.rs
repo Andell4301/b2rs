@@ -3,6 +3,7 @@ use crate::enums::{BucketType, BucketTypeFilter, CORSRuleOperation, FileAction, 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -222,6 +223,21 @@ pub struct ReplicationConfiguration {
     pub as_replication_destination: Option<AsReplicationDestination>,
 }
 
+impl ReplicationConfiguration {
+    pub fn to_request_value(&self) -> Option<ReplicationConfigurationValue> {
+        if let Some(value) = &self.value {
+            return Some(value.clone());
+        }
+        if self.as_replication_source.is_none() && self.as_replication_destination.is_none() {
+            return None;
+        }
+        Some(ReplicationConfigurationValue {
+            as_replication_source: self.as_replication_source.clone(),
+            as_replication_destination: self.as_replication_destination.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileListRequest {
@@ -278,7 +294,7 @@ pub struct CreateBucketRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_server_side_encryption: Option<ServerSideEncryptionValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replication_configuration: Option<ReplicationConfiguration>,
+    pub replication_configuration: Option<ReplicationConfigurationValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -299,7 +315,7 @@ pub struct UpdateBucketRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_retention: Option<DefaultFileRetentionConfiguration>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub replication_configuration: Option<ReplicationConfiguration>,
+    pub replication_configuration: Option<ReplicationConfigurationValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub if_revision_is: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -447,6 +463,8 @@ pub struct BucketNotificationRulesRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BucketNotificationRulesResponse {
+    #[serde(default)]
+    pub bucket_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub event_notification_rules: Vec<BucketEventNotificationRule>,
 }
@@ -492,6 +510,35 @@ pub struct DownloadedFile {
     pub content_sha1: Option<String>,
     pub file_info: HashMap<String, String>,
     pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHeaders {
+    pub file_id: String,
+    pub file_name: String,
+    pub content_length: i64,
+    pub content_type: String,
+    pub content_sha1: Option<String>,
+    pub file_info: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedFile {
+    pub path: PathBuf,
+    pub file_id: String,
+    pub file_name: String,
+    pub content_length: i64,
+    pub content_type: String,
+    pub content_sha1: Option<String>,
+    pub file_info: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+}
+
+impl StreamedFile {
+    pub fn is_whole_file(&self) -> bool {
+        !self.headers.contains_key("content-range")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

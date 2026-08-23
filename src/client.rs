@@ -1,12 +1,12 @@
 use crate::auth::B2Auth;
 use crate::enums::{BucketType, BucketTypeFilter, Capability, LegalHoldStatus};
-use crate::error::{B2Error, B2Result, raise_if_error};
+use crate::error::{B2Error, B2Result, error_from_response};
 use crate::models::*;
 use async_stream::try_stream;
 use futures_core::stream::Stream;
 use mime_guess;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Response};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -17,6 +17,8 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use url_escape;
 
+const NO_QUERY: &[(&str, String)] = &[];
+
 #[derive(Debug, Clone, Default)]
 pub struct BucketOptions {
     pub bucket_info: Option<HashMap<String, Value>>,
@@ -24,7 +26,7 @@ pub struct BucketOptions {
     pub lifecycle_rules: Option<Vec<LifecycleRule>>,
     pub file_lock_enabled: Option<bool>,
     pub default_server_side_encryption: Option<ServerSideEncryptionValue>,
-    pub replication_configuration: Option<crate::models::ReplicationConfiguration>,
+    pub replication_configuration: Option<ReplicationConfigurationValue>,
 }
 
 impl BucketOptions {
@@ -41,7 +43,7 @@ pub struct UpdateBucketOptions {
     pub lifecycle_rules: Option<Vec<LifecycleRule>>,
     pub default_server_side_encryption: Option<ServerSideEncryptionValue>,
     pub default_retention: Option<DefaultFileRetentionConfiguration>,
-    pub replication_configuration: Option<crate::models::ReplicationConfiguration>,
+    pub replication_configuration: Option<ReplicationConfigurationValue>,
     pub if_revision_is: Option<i64>,
     pub file_lock_enabled: Option<bool>,
 }
@@ -192,6 +194,9 @@ impl CopyFileOptions {
 pub struct B2Client {
     pub auth: B2Auth,
     pub api_version: String,
+    pub max_retries: u32,
+    pub backoff_base_secs: u64,
+    pub backoff_max_secs: u64,
     client: Client,
 }
 
@@ -203,12 +208,12 @@ impl B2Client {
     pub fn new_with_timeout(auth: B2Auth, timeout: Duration) -> B2Result<Self> {
         let client = Client::builder().timeout(timeout).user_agent("b2rs").build()?;
         let api_version = auth.api_version().to_string();
-        Ok(Self { auth, api_version, client })
+        Ok(Self { auth, api_version, max_retries: 4, backoff_base_secs: 1, backoff_max_secs: 64, client })
     }
 
     pub fn new_with_client(auth: B2Auth, client: Client) -> Self {
         let api_version = auth.api_version().to_string();
-        Self { auth, api_version, client }
+        Self { auth, api_version, max_retries: 4, backoff_base_secs: 1, backoff_max_secs: 64, client }
     }
 
     pub fn reqwest_client(&self) -> &Client {
@@ -237,10 +242,75 @@ impl B2Client {
         Ok(format!("{api_url}/b2api/{}/{}", self.api_version, endpoint))
     }
 
-    async fn auth_headers(&self) -> B2Result<HeaderMap> {
-        let mut headers = HeaderMap::new();
-        insert_header(&mut headers, "Authorization", &self.auth.token().await?)?;
-        Ok(headers)
+    async fn reauthorize(&self) -> B2Result<()> {
+        self.auth.clear_auth().await;
+        self.auth.ensure(Some(&self.client)).await?;
+        Ok(())
+    }
+
+    fn backoff_delay(&self, attempt: u32, retry_after: Option<u64>) -> Duration {
+        let secs = match retry_after {
+            Some(secs) => secs,
+            None => self.backoff_base_secs.saturating_mul(1u64 << attempt.min(16)),
+        };
+        Duration::from_secs(secs.min(self.backoff_max_secs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send<Q>(
+        &self,
+        method: Method,
+        url: &str,
+        query: &Q,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+        json: bool,
+        auth: bool,
+        retry: bool,
+    ) -> B2Result<Response>
+    where
+        Q: Serialize + ?Sized,
+    {
+        let mut attempt: u32 = 0;
+        let mut reauthorized = false;
+
+        loop {
+            let mut headers = headers.clone();
+            if auth {
+                self.ensure_authorized().await?;
+                insert_header(&mut headers, "Authorization", &self.auth.token().await?)?;
+            }
+
+            let mut builder = self.client.request(method.clone(), url).headers(headers).query(query);
+            if let Some(body) = &body {
+                if json {
+                    builder = builder.header(CONTENT_TYPE, "application/json");
+                }
+                builder = builder.body(body.clone());
+            }
+
+            let err: B2Error = match builder.send().await {
+                Ok(resp) => match error_from_response(resp).await? {
+                    Ok(resp) => return Ok(resp),
+                    Err(api_err) => api_err.into(),
+                },
+                Err(transport) => B2Error::Http(transport),
+            };
+
+            if auth && !reauthorized && err.is_auth_expired() {
+                reauthorized = true;
+                self.reauthorize().await?;
+                continue;
+            }
+
+            if retry && attempt < self.max_retries && err.is_retryable() {
+                tokio::time::sleep(self.backoff_delay(attempt, err.retry_after())).await;
+                attempt += 1;
+                continue;
+            }
+
+            return Err(err);
+        }
     }
 
     async fn post_json<B, R>(&self, endpoint: &str, body: &B) -> B2Result<R>
@@ -248,10 +318,12 @@ impl B2Client {
         B: Serialize,
         R: DeserializeOwned,
     {
-        let _auth = self.ensure_authorized().await?;
+        self.ensure_authorized().await?;
         let url = self.api_url(endpoint).await?;
-        let resp = self.client.post(url).headers(self.auth_headers().await?).json(body).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let payload = serde_json::to_vec(body)?;
+        let resp = self
+            .send(Method::POST, &url, NO_QUERY, HeaderMap::new(), Some(payload), true, true, true)
+            .await?;
         Ok(resp.json::<R>().await?)
     }
 
@@ -260,10 +332,9 @@ impl B2Client {
         Q: Serialize,
         R: DeserializeOwned,
     {
-        let _auth = self.ensure_authorized().await?;
+        self.ensure_authorized().await?;
         let url = self.api_url(endpoint).await?;
-        let resp = self.client.get(url).headers(self.auth_headers().await?).query(query).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let resp = self.send(Method::GET, &url, query, HeaderMap::new(), None, false, true, true).await?;
         Ok(resp.json::<R>().await?)
     }
 
@@ -371,10 +442,10 @@ impl B2Client {
                 for file in page.files {
                     yield file;
                 }
-                match (page.next_file_name, page.next_file_id) {
-                    (Some(next_name), Some(next_id)) if !next_name.is_empty() && !next_id.is_empty() => {
+                match page.next_file_name {
+                    Some(next_name) if !next_name.is_empty() => {
                         start_name = Some(next_name);
-                        start_id = Some(next_id);
+                        start_id = page.next_file_id.filter(|id| !id.is_empty());
                     }
                     _ => break,
                 }
@@ -426,16 +497,14 @@ impl B2Client {
         self.post_json("b2_delete_key", &body).await
     }
 
-    pub async fn get_bucket_notification_rules(&self, bucket_id: &str) -> B2Result<Vec<BucketEventNotificationRule>> {
+    pub async fn get_bucket_notification_rules(&self, bucket_id: &str) -> B2Result<BucketNotificationRulesResponse> {
         let query = vec![("bucketId", bucket_id.to_string())];
-        let data: BucketNotificationRulesResponse = self.get_json("b2_get_bucket_notification_rules", &query).await?;
-        Ok(data.event_notification_rules)
+        self.get_json("b2_get_bucket_notification_rules", &query).await
     }
 
-    pub async fn set_bucket_notification_rules(&self, bucket_id: &str, rules: Vec<BucketEventNotificationRule>) -> B2Result<Vec<BucketEventNotificationRule>> {
+    pub async fn set_bucket_notification_rules(&self, bucket_id: &str, rules: Vec<BucketEventNotificationRule>) -> B2Result<BucketNotificationRulesResponse> {
         let body = BucketNotificationRulesRequest { bucket_id: bucket_id.to_string(), event_notification_rules: rules };
-        let data: BucketNotificationRulesResponse = self.post_json("b2_set_bucket_notification_rules", &body).await?;
-        Ok(data.event_notification_rules)
+        self.post_json("b2_set_bucket_notification_rules", &body).await
     }
 
     pub async fn get_upload_url(&self, bucket_id: &str) -> B2Result<UploadUrl> {
@@ -479,9 +548,47 @@ impl B2Client {
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key-Md5", options.sse_c_key_md5_b64)?;
         insert_file_info_headers(&mut headers, options.file_info.as_ref())?;
 
-        let resp = self.client.post(&upload_url.upload_url).headers(headers).body(data).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let resp = self
+            .send(Method::POST, &upload_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false)
+            .await?;
         Ok(resp.json::<FileVersion>().await?)
+    }
+
+    pub async fn upload_file_with_retry(&self, bucket_id: &str, file_name: &str, options: UploadFileOptions, max_attempts: u32) -> B2Result<FileVersion> {
+        let data = match &options.data {
+            Some(data) => data.clone(),
+            None => match &options.file_path {
+                Some(path) => tokio::fs::read(path).await?,
+                None => return Err(B2Error::InvalidInput("upload_file_with_retry requires either data or file_path".to_string())),
+            },
+        };
+
+        let max_attempts = max_attempts.max(1);
+        let mut upload_url: Option<UploadUrl> = None;
+        let mut last: Option<B2Error> = None;
+
+        for attempt in 0..max_attempts {
+            let url = match upload_url.take() {
+                Some(url) => url,
+                None => self.get_upload_url(bucket_id).await?,
+            };
+            let mut attempt_options = options.clone();
+            attempt_options.data = Some(data.clone());
+            attempt_options.file_path = None;
+
+            match self.upload_file(&url, file_name, attempt_options).await {
+                Ok(file) => return Ok(file),
+                Err(err) => {
+                    if attempt + 1 == max_attempts || !err.is_upload_retryable() {
+                        return Err(err);
+                    }
+                    last = Some(err);
+                }
+            }
+            tokio::time::sleep(self.backoff_delay(attempt, last.as_ref().and_then(B2Error::retry_after))).await;
+        }
+
+        Err(last.unwrap_or_else(|| B2Error::InvalidInput("upload retry loop exhausted".to_string())))
     }
 
     pub async fn delete_file_version(&self, file_name: &str, file_id: &str, bypass_governance: bool) -> B2Result<DeletedFileResponse> {
@@ -509,57 +616,91 @@ impl B2Client {
         self.post_json("b2_get_download_authorization", &body).await
     }
 
-    async fn download_headers(&self, options: &DownloadOptions) -> B2Result<HeaderMap> {
-        let token = match options.download_auth_token.as_deref() {
-            Some(t) => t.to_string(),
-            None => self.auth.token().await?,
-        };
+    async fn download_headers(&self, options: &DownloadOptions) -> B2Result<(HeaderMap, bool)> {
         let mut headers = HeaderMap::new();
-        insert_header(&mut headers, "Authorization", &token)?;
+        let use_account_auth = match options.download_auth_token.as_deref() {
+            Some(token) => {
+                insert_header(&mut headers, "Authorization", token)?;
+                false
+            }
+            None => true,
+        };
         insert_optional_header(&mut headers, "Range", options.byte_range.as_deref())?;
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Algorithm", options.sse_c_algorithm.as_deref())?;
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key", options.sse_c_key_b64.as_deref())?;
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key-Md5", options.sse_c_key_md5_b64.as_deref())?;
-        Ok(headers)
+        Ok((headers, use_account_auth))
+    }
+
+    fn reject_download_token(options: &DownloadOptions) -> B2Result<()> {
+        if options.download_auth_token.is_some() {
+            return Err(B2Error::InvalidInput(
+                "download_auth_token is scoped to b2_download_file_by_name; use download_file_by_name or stream_download_by_name".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn by_name_url(&self, bucket_name: &str, file_name: &str) -> B2Result<String> {
+        let base = self.auth.download_url().await?;
+        Ok(format!("{}/file/{}/{}", base, percent_encode(bucket_name, false), percent_encode(file_name, true)))
     }
 
     pub async fn download_file_by_id(&self, file_id: &str, options: DownloadOptions) -> B2Result<DownloadedFile> {
-        let _auth = self.ensure_authorized().await?;
+        Self::reject_download_token(&options)?;
+        self.ensure_authorized().await?;
         let url = self.download_url("b2_download_file_by_id").await?;
         let mut params = download_params(&options);
         params.push(("fileId", file_id.to_string()));
-        let resp = self.client.get(url).headers(self.download_headers(&options).await?).query(&params).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::GET, &url, &params, headers, None, false, auth, true).await?;
         downloaded_file_from_response(resp).await
     }
 
     pub async fn download_file_by_name(&self, bucket_name: &str, file_name: &str, options: DownloadOptions) -> B2Result<DownloadedFile> {
-        let _auth = self.ensure_authorized().await?;
-        let base = self.auth.download_url().await?;
-        let url = format!("{}/file/{}/{}", base, percent_encode(bucket_name, false), percent_encode(file_name, true));
+        self.ensure_authorized().await?;
+        let url = self.by_name_url(bucket_name, file_name).await?;
         let params = download_params(&options);
-        let resp = self.client.get(url).headers(self.download_headers(&options).await?).query(&params).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::GET, &url, &params, headers, None, false, auth, true).await?;
         downloaded_file_from_response(resp).await
     }
 
-    pub async fn stream_download_by_id(&self, file_id: &str, destination: &Path, options: DownloadOptions) -> B2Result<PathBuf> {
-        let _auth = self.ensure_authorized().await?;
+    pub async fn head_file_by_id(&self, file_id: &str, options: DownloadOptions) -> B2Result<FileHeaders> {
+        Self::reject_download_token(&options)?;
+        self.ensure_authorized().await?;
+        let url = self.download_url("b2_download_file_by_id").await?;
+        let params = vec![("fileId", file_id.to_string())];
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::HEAD, &url, &params, headers, None, false, auth, true).await?;
+        Ok(file_headers_from_response(&resp))
+    }
+
+    pub async fn head_file_by_name(&self, bucket_name: &str, file_name: &str, options: DownloadOptions) -> B2Result<FileHeaders> {
+        self.ensure_authorized().await?;
+        let url = self.by_name_url(bucket_name, file_name).await?;
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::HEAD, &url, NO_QUERY, headers, None, false, auth, true).await?;
+        Ok(file_headers_from_response(&resp))
+    }
+
+    pub async fn stream_download_by_id(&self, file_id: &str, destination: &Path, options: DownloadOptions) -> B2Result<StreamedFile> {
+        Self::reject_download_token(&options)?;
+        self.ensure_authorized().await?;
         let url = self.download_url("b2_download_file_by_id").await?;
         let mut params = download_params(&options);
         params.push(("fileId", file_id.to_string()));
-        let resp = self.client.get(url).headers(self.download_headers(&options).await?).query(&params).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::GET, &url, &params, headers, None, false, auth, true).await?;
         stream_response_to_file(resp, destination).await
     }
 
-    pub async fn stream_download_by_name(&self, bucket_name: &str, file_name: &str, destination: &Path, options: DownloadOptions) -> B2Result<PathBuf> {
-        let _auth = self.ensure_authorized().await?;
-        let base = self.auth.download_url().await?;
-        let url = format!("{}/file/{}/{}", base, percent_encode(bucket_name, false), percent_encode(file_name, true));
+    pub async fn stream_download_by_name(&self, bucket_name: &str, file_name: &str, destination: &Path, options: DownloadOptions) -> B2Result<StreamedFile> {
+        self.ensure_authorized().await?;
+        let url = self.by_name_url(bucket_name, file_name).await?;
         let params = download_params(&options);
-        let resp = self.client.get(url).headers(self.download_headers(&options).await?).query(&params).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let (headers, auth) = self.download_headers(&options).await?;
+        let resp = self.send(Method::GET, &url, &params, headers, None, false, auth, true).await?;
         stream_response_to_file(resp, destination).await
     }
 
@@ -595,9 +736,35 @@ impl B2Client {
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key", options.sse_c_key_b64.as_deref())?;
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key-Md5", options.sse_c_key_md5_b64.as_deref())?;
 
-        let resp = self.client.post(&upload_part_url.upload_url).headers(headers).body(data).send().await?;
-        let resp = raise_if_error(resp).await?;
+        let resp = self
+            .send(Method::POST, &upload_part_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false)
+            .await?;
         Ok(resp.json::<Part>().await?)
+    }
+
+    pub async fn upload_part_with_retry(&self, file_id: &str, part_number: i32, data: Vec<u8>, options: UploadPartOptions, max_attempts: u32) -> B2Result<Part> {
+        let max_attempts = max_attempts.max(1);
+        let mut upload_url: Option<UploadPartUrl> = None;
+        let mut last: Option<B2Error> = None;
+
+        for attempt in 0..max_attempts {
+            let url = match upload_url.take() {
+                Some(url) => url,
+                None => self.get_upload_part_url(file_id).await?,
+            };
+            match self.upload_part(&url, part_number, data.clone(), options.clone()).await {
+                Ok(part) => return Ok(part),
+                Err(err) => {
+                    if attempt + 1 == max_attempts || !err.is_upload_retryable() {
+                        return Err(err);
+                    }
+                    last = Some(err);
+                }
+            }
+            tokio::time::sleep(self.backoff_delay(attempt, last.as_ref().and_then(B2Error::retry_after))).await;
+        }
+
+        Err(last.unwrap_or_else(|| B2Error::InvalidInput("upload part retry loop exhausted".to_string())))
     }
 
     pub async fn copy_part(&self, source_file_id: &str, large_file_id: &str, part_number: i32, options: CopyPartOptions) -> B2Result<Part> {
@@ -750,9 +917,7 @@ fn push_param(params: &mut Vec<(&'static str, String)>, key: &'static str, value
     }
 }
 
-async fn downloaded_file_from_response(resp: Response) -> B2Result<DownloadedFile> {
-    let headers = resp.headers().clone();
-    let content = resp.bytes().await?.to_vec();
+fn split_headers(headers: &HeaderMap) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut all_headers = HashMap::new();
     let mut file_info = HashMap::new();
 
@@ -764,33 +929,92 @@ async fn downloaded_file_from_response(resp: Response) -> B2Result<DownloadedFil
         }
         all_headers.insert(name, value);
     }
+    (all_headers, file_info)
+}
 
-    let file_id = header_to_string(&headers, "X-Bz-File-Id").unwrap_or_default();
-    let file_name = header_to_string(&headers, "X-Bz-File-Name").map(|v| url_escape::decode(&v).to_string()).unwrap_or_default();
-    let content_length = header_to_string(&headers, "Content-Length").and_then(|v| v.parse::<i64>().ok()).unwrap_or(content.len() as i64);
-    let content_type = header_to_string(&headers, "Content-Type").unwrap_or_else(|| "application/octet-stream".to_string());
-    let content_sha1 = header_to_string(&headers, "X-Bz-Content-Sha1");
+struct ParsedFileHeaders {
+    file_id: String,
+    file_name: String,
+    content_length: i64,
+    content_type: String,
+    content_sha1: Option<String>,
+    file_info: HashMap<String, String>,
+    headers: HashMap<String, String>,
+}
 
-    Ok(DownloadedFile { content, file_id, file_name, content_length, content_type, content_sha1, file_info, headers: all_headers })
+fn parse_file_headers(headers: &HeaderMap, body_len: i64) -> ParsedFileHeaders {
+    let (all_headers, file_info) = split_headers(headers);
+    ParsedFileHeaders {
+        file_id: header_to_string(headers, "X-Bz-File-Id").unwrap_or_default(),
+        file_name: header_to_string(headers, "X-Bz-File-Name").map(|v| url_escape::decode(&v).to_string()).unwrap_or_default(),
+        content_length: header_to_string(headers, "Content-Length").and_then(|v| v.parse::<i64>().ok()).unwrap_or(body_len),
+        content_type: header_to_string(headers, "Content-Type").unwrap_or_else(|| "application/octet-stream".to_string()),
+        content_sha1: header_to_string(headers, "X-Bz-Content-Sha1"),
+        file_info,
+        headers: all_headers,
+    }
+}
+
+fn file_headers_from_response(resp: &Response) -> FileHeaders {
+    let p = parse_file_headers(resp.headers(), 0);
+    FileHeaders {
+        file_id: p.file_id,
+        file_name: p.file_name,
+        content_length: p.content_length,
+        content_type: p.content_type,
+        content_sha1: p.content_sha1,
+        file_info: p.file_info,
+        headers: p.headers,
+    }
+}
+
+async fn downloaded_file_from_response(resp: Response) -> B2Result<DownloadedFile> {
+    let headers = resp.headers().clone();
+    let content = resp.bytes().await?.to_vec();
+    let p = parse_file_headers(&headers, content.len() as i64);
+    Ok(DownloadedFile {
+        content,
+        file_id: p.file_id,
+        file_name: p.file_name,
+        content_length: p.content_length,
+        content_type: p.content_type,
+        content_sha1: p.content_sha1,
+        file_info: p.file_info,
+        headers: p.headers,
+    })
 }
 
 fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned)
 }
 
-async fn stream_response_to_file(mut resp: Response, destination: &Path) -> B2Result<PathBuf> {
+async fn stream_response_to_file(mut resp: Response, destination: &Path) -> B2Result<StreamedFile> {
+    let headers = resp.headers().clone();
+
     if let Some(parent) = destination.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
     let mut file = tokio::fs::File::create(destination).await?;
+    let mut written: i64 = 0;
     while let Some(chunk) = resp.chunk().await? {
         file.write_all(&chunk).await?;
+        written += chunk.len() as i64;
     }
     file.flush().await?;
 
-    Ok(destination.to_path_buf())
+    let p = parse_file_headers(&headers, written);
+    Ok(StreamedFile {
+        path: destination.to_path_buf(),
+        file_id: p.file_id,
+        file_name: p.file_name,
+        content_length: p.content_length,
+        content_type: p.content_type,
+        content_sha1: p.content_sha1,
+        file_info: p.file_info,
+        headers: p.headers,
+    })
 }
 
 fn sha1_hex(data: &[u8]) -> String {

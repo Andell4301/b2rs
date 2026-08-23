@@ -91,9 +91,13 @@ pub enum FileAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileReplicationStatus {
+    #[serde(alias = "PENDING")]
     Pending,
+    #[serde(alias = "COMPLETED")]
     Completed,
+    #[serde(alias = "FAILED")]
     Failed,
+    #[serde(alias = "REPLICA")]
     Replica,
     #[serde(untagged)]
     Unknown(String),
