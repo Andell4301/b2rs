@@ -142,4 +142,15 @@ impl B2Auth {
         let mut guard = self.state.auth.lock().await;
         *guard = None;
     }
+
+    //Drop cached auth only if token is still the cached one. If several in-flight requests
+    // are rejected with an expired token, only the first to come back re-authorizes.
+    pub async fn clear_auth_if_token(&self, token: &str) -> bool {
+        let mut guard = self.state.auth.lock().await;
+        if guard.as_ref().is_some_and(|auth| auth.authorization_token == token) {
+            *guard = None;
+            return true;
+        }
+        false
+    }
 }

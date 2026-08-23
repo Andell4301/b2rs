@@ -3,6 +3,7 @@ use crate::enums::{BucketType, BucketTypeFilter, Capability, LegalHoldStatus};
 use crate::error::{B2Error, B2Result, error_from_response};
 use crate::models::*;
 use async_stream::try_stream;
+use bytes::Bytes;
 use futures_core::stream::Stream;
 use mime_guess;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -56,7 +57,7 @@ impl UpdateBucketOptions {
 
 #[derive(Debug, Clone, Default)]
 pub struct UploadFileOptions {
-    pub data: Option<Vec<u8>>,
+    pub data: Option<Bytes>,
     pub file_path: Option<PathBuf>,
     pub content_type: Option<String>,
     pub content_sha1: Option<String>,
@@ -86,8 +87,8 @@ impl UploadFileOptions {
         Self { file_path: Some(path.to_path_buf()), ..Default::default() }
     }
 
-    pub fn new_from_data(data: Vec<u8>) -> Self {
-        Self { data: Some(data), ..Default::default() }
+    pub fn new_from_data(data: impl Into<Bytes>) -> Self {
+        Self { data: Some(data.into()), ..Default::default() }
     }
 }
 
@@ -242,13 +243,17 @@ impl B2Client {
         Ok(format!("{api_url}/b2api/{}/{}", self.api_version, endpoint))
     }
 
-    async fn reauthorize(&self) -> B2Result<()> {
-        self.auth.clear_auth().await;
+    async fn reauthorize(&self, stale_token: &str) -> B2Result<()> {
+        self.auth.clear_auth_if_token(stale_token).await;
         self.auth.ensure(Some(&self.client)).await?;
         Ok(())
     }
 
-    fn backoff_delay(&self, attempt: u32, retry_after: Option<u64>) -> Duration {
+    /// How long to wait before retry number `attempt` (counting from zero):
+    /// the server's `Retry-After` when it sent one, otherwise exponential
+    /// backoff from `backoff_base_secs`, either way capped at
+    /// `backoff_max_secs`.
+    pub fn backoff_delay(&self, attempt: u32, retry_after: Option<u64>) -> Duration {
         let secs = match retry_after {
             Some(secs) => secs,
             None => self.backoff_base_secs.saturating_mul(1u64 << attempt.min(16)),
@@ -257,17 +262,7 @@ impl B2Client {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send<Q>(
-        &self,
-        method: Method,
-        url: &str,
-        query: &Q,
-        headers: HeaderMap,
-        body: Option<Vec<u8>>,
-        json: bool,
-        auth: bool,
-        retry: bool,
-    ) -> B2Result<Response>
+    async fn send<Q>(&self, method: Method, url: &str, query: &Q, headers: HeaderMap, body: Option<Bytes>, json: bool, auth: bool, retry: bool) -> B2Result<Response>
     where
         Q: Serialize + ?Sized,
     {
@@ -276,9 +271,14 @@ impl B2Client {
 
         loop {
             let mut headers = headers.clone();
+            // The token comes from the same authorization that `ensure`
+            // returned, not a second read of the cache, which another task
+            // could clear in between.
+            let mut token = None;
             if auth {
-                self.ensure_authorized().await?;
-                insert_header(&mut headers, "Authorization", &self.auth.token().await?)?;
+                let authorization = self.ensure_authorized().await?;
+                insert_header(&mut headers, "Authorization", &authorization.authorization_token)?;
+                token = Some(authorization.authorization_token);
             }
 
             let mut builder = self.client.request(method.clone(), url).headers(headers).query(query);
@@ -297,9 +297,9 @@ impl B2Client {
                 Err(transport) => B2Error::Http(transport),
             };
 
-            if auth && !reauthorized && err.is_auth_expired() {
+            if let Some(token) = token.filter(|_| !reauthorized && err.is_auth_expired()) {
                 reauthorized = true;
-                self.reauthorize().await?;
+                self.reauthorize(&token).await?;
                 continue;
             }
 
@@ -320,10 +320,8 @@ impl B2Client {
     {
         self.ensure_authorized().await?;
         let url = self.api_url(endpoint).await?;
-        let payload = serde_json::to_vec(body)?;
-        let resp = self
-            .send(Method::POST, &url, NO_QUERY, HeaderMap::new(), Some(payload), true, true, true)
-            .await?;
+        let payload = Bytes::from(serde_json::to_vec(body)?);
+        let resp = self.send(Method::POST, &url, NO_QUERY, HeaderMap::new(), Some(payload), true, true, true).await?;
         Ok(resp.json::<R>().await?)
     }
 
@@ -512,11 +510,15 @@ impl B2Client {
         self.get_json("b2_get_upload_url", &query).await
     }
 
+    /// One attempt against one upload URL. A failure here is not retried
+    /// because the remedy usually involves a different URL; use
+    /// [`upload_file_with_retry`](Self::upload_file_with_retry) or an
+    /// [`UploadUrlPool`](crate::UploadUrlPool) for that.
     pub async fn upload_file(&self, upload_url: &UploadUrl, file_name: &str, options: UploadFileOptions) -> B2Result<FileVersion> {
         let data = match options.data {
             Some(data) => data,
             None => match options.file_path {
-                Some(path) => tokio::fs::read(path).await?,
+                Some(path) => Bytes::from(tokio::fs::read(path).await?),
                 None => return Err(B2Error::InvalidInput("upload_file requires either data or file_path".to_string())),
             },
         };
@@ -548,47 +550,16 @@ impl B2Client {
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key-Md5", options.sse_c_key_md5_b64)?;
         insert_file_info_headers(&mut headers, options.file_info.as_ref())?;
 
-        let resp = self
-            .send(Method::POST, &upload_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false)
-            .await?;
+        let resp = self.send(Method::POST, &upload_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false).await?;
         Ok(resp.json::<FileVersion>().await?)
     }
 
+    /// Upload with the B2 retry rules applied: fetch an upload URL, and on a
+    /// retryable failure back off (honouring `Retry-After`) and try again,
+    /// replacing the URL when the failure says it is spent. The file's bytes
+    /// are read once and shared across attempts.
     pub async fn upload_file_with_retry(&self, bucket_id: &str, file_name: &str, options: UploadFileOptions, max_attempts: u32) -> B2Result<FileVersion> {
-        let data = match &options.data {
-            Some(data) => data.clone(),
-            None => match &options.file_path {
-                Some(path) => tokio::fs::read(path).await?,
-                None => return Err(B2Error::InvalidInput("upload_file_with_retry requires either data or file_path".to_string())),
-            },
-        };
-
-        let max_attempts = max_attempts.max(1);
-        let mut upload_url: Option<UploadUrl> = None;
-        let mut last: Option<B2Error> = None;
-
-        for attempt in 0..max_attempts {
-            let url = match upload_url.take() {
-                Some(url) => url,
-                None => self.get_upload_url(bucket_id).await?,
-            };
-            let mut attempt_options = options.clone();
-            attempt_options.data = Some(data.clone());
-            attempt_options.file_path = None;
-
-            match self.upload_file(&url, file_name, attempt_options).await {
-                Ok(file) => return Ok(file),
-                Err(err) => {
-                    if attempt + 1 == max_attempts || !err.is_upload_retryable() {
-                        return Err(err);
-                    }
-                    last = Some(err);
-                }
-            }
-            tokio::time::sleep(self.backoff_delay(attempt, last.as_ref().and_then(B2Error::retry_after))).await;
-        }
-
-        Err(last.unwrap_or_else(|| B2Error::InvalidInput("upload retry loop exhausted".to_string())))
+        self.upload_url_pool(bucket_id, 1).upload_file(file_name, options, max_attempts).await
     }
 
     pub async fn delete_file_version(&self, file_name: &str, file_id: &str, bypass_governance: bool) -> B2Result<DeletedFileResponse> {
@@ -634,9 +605,7 @@ impl B2Client {
 
     fn reject_download_token(options: &DownloadOptions) -> B2Result<()> {
         if options.download_auth_token.is_some() {
-            return Err(B2Error::InvalidInput(
-                "download_auth_token is scoped to b2_download_file_by_name; use download_file_by_name or stream_download_by_name".to_string(),
-            ));
+            return Err(B2Error::InvalidInput("download_auth_token is scoped to b2_download_file_by_name; use download_file_by_name or stream_download_by_name".to_string()));
         }
         Ok(())
     }
@@ -725,7 +694,10 @@ impl B2Client {
         self.get_json("b2_get_upload_part_url", &query).await
     }
 
-    pub async fn upload_part(&self, upload_part_url: &UploadPartUrl, part_number: i32, data: Vec<u8>, options: UploadPartOptions) -> B2Result<Part> {
+    /// One attempt against one upload-part URL; see [`upload_file`](Self::upload_file)
+    /// for why this does not retry.
+    pub async fn upload_part(&self, upload_part_url: &UploadPartUrl, part_number: i32, data: impl Into<Bytes>, options: UploadPartOptions) -> B2Result<Part> {
+        let data = data.into();
         let content_sha1 = options.content_sha1.unwrap_or_else(|| sha1_hex(&data));
         let mut headers = HeaderMap::new();
         insert_header(&mut headers, "Authorization", &upload_part_url.authorization_token)?;
@@ -736,16 +708,20 @@ impl B2Client {
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key", options.sse_c_key_b64.as_deref())?;
         insert_optional_header(&mut headers, "X-Bz-Server-Side-Encryption-Customer-Key-Md5", options.sse_c_key_md5_b64.as_deref())?;
 
-        let resp = self
-            .send(Method::POST, &upload_part_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false)
-            .await?;
+        let resp = self.send(Method::POST, &upload_part_url.upload_url.clone(), NO_QUERY, headers, Some(data), false, false, false).await?;
         Ok(resp.json::<Part>().await?)
     }
 
-    pub async fn upload_part_with_retry(&self, file_id: &str, part_number: i32, data: Vec<u8>, options: UploadPartOptions, max_attempts: u32) -> B2Result<Part> {
+    /// Upload one part with the B2 retry rules applied; see
+    /// [`upload_file_with_retry`](Self::upload_file_with_retry).
+    pub async fn upload_part_with_retry(&self, file_id: &str, part_number: i32, data: impl Into<Bytes>, options: UploadPartOptions, max_attempts: u32) -> B2Result<Part> {
+        let data = data.into();
+        let mut options = options;
+        if options.content_sha1.is_none() {
+            options.content_sha1 = Some(sha1_hex(&data));
+        }
         let max_attempts = max_attempts.max(1);
         let mut upload_url: Option<UploadPartUrl> = None;
-        let mut last: Option<B2Error> = None;
 
         for attempt in 0..max_attempts {
             let url = match upload_url.take() {
@@ -758,13 +734,19 @@ impl B2Client {
                     if attempt + 1 == max_attempts || !err.is_upload_retryable() {
                         return Err(err);
                     }
-                    last = Some(err);
+                    if !err.requires_new_upload_url() {
+                        upload_url = Some(url);
+                    }
+                    // An expired upload token is not a sign of server stress,
+                    // so a fresh URL is fetched right away.
+                    if !err.is_auth_expired() {
+                        tokio::time::sleep(self.backoff_delay(attempt, err.retry_after())).await;
+                    }
                 }
             }
-            tokio::time::sleep(self.backoff_delay(attempt, last.as_ref().and_then(B2Error::retry_after))).await;
         }
 
-        Err(last.unwrap_or_else(|| B2Error::InvalidInput("upload part retry loop exhausted".to_string())))
+        Err(B2Error::InvalidInput("unreachable: upload part retry loop exited without returning".to_string()))
     }
 
     pub async fn copy_part(&self, source_file_id: &str, large_file_id: &str, part_number: i32, options: CopyPartOptions) -> B2Result<Part> {
@@ -957,15 +939,7 @@ fn parse_file_headers(headers: &HeaderMap, body_len: i64) -> ParsedFileHeaders {
 
 fn file_headers_from_response(resp: &Response) -> FileHeaders {
     let p = parse_file_headers(resp.headers(), 0);
-    FileHeaders {
-        file_id: p.file_id,
-        file_name: p.file_name,
-        content_length: p.content_length,
-        content_type: p.content_type,
-        content_sha1: p.content_sha1,
-        file_info: p.file_info,
-        headers: p.headers,
-    }
+    FileHeaders { file_id: p.file_id, file_name: p.file_name, content_length: p.content_length, content_type: p.content_type, content_sha1: p.content_sha1, file_info: p.file_info, headers: p.headers }
 }
 
 async fn downloaded_file_from_response(resp: Response) -> B2Result<DownloadedFile> {
@@ -1017,7 +991,7 @@ async fn stream_response_to_file(mut resp: Response, destination: &Path) -> B2Re
     })
 }
 
-fn sha1_hex(data: &[u8]) -> String {
+pub(crate) fn sha1_hex(data: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(data);
     hex::encode(hasher.finalize())

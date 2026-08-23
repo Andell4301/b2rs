@@ -231,10 +231,7 @@ impl ReplicationConfiguration {
         if self.as_replication_source.is_none() && self.as_replication_destination.is_none() {
             return None;
         }
-        Some(ReplicationConfigurationValue {
-            as_replication_source: self.as_replication_source.clone(),
-            as_replication_destination: self.as_replication_destination.clone(),
-        })
+        Some(ReplicationConfigurationValue { as_replication_source: self.as_replication_source.clone(), as_replication_destination: self.as_replication_destination.clone() })
     }
 }
 

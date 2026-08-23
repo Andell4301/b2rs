@@ -54,11 +54,13 @@ dependencies = [
 
 [[package]]
 name = "b2rs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-stream",
  "base64",
+ "bytes",
  "futures-core",
+ "futures-util",
  "hex",
  "mime_guess",
  "reqwest",

@@ -1,13 +1,15 @@
 [package]
 name = "b2rs"
 description = "A Rust client for Backblaze B2."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 
 [dependencies]
 async-stream = "0.3.6"
 base64 = "0.22.1"
+bytes = "1.10.1"
 futures-core = "0.3.32"
+futures-util = { version = "0.3.32", default-features = false, features = ["alloc"] }
 hex = "0.4.3"
 mime_guess = "2.0.5"
 reqwest = { version = "0.13.4", features = ["json", "query", "form", "stream"] }
