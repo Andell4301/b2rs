@@ -63,7 +63,6 @@ impl UploadUrlPool {
         self.idle().len()
     }
 
-
     fn idle(&self) -> MutexGuard<'_, Vec<UploadUrl>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }

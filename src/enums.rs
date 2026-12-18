@@ -72,6 +72,14 @@ pub enum CORSRuleOperation {
     UploadFile,
     #[serde(rename = "b2_upload_part")]
     UploadPart,
+    #[serde(rename = "s3_delete")]
+    S3Delete,
+    #[serde(rename = "s3_get")]
+    S3Get,
+    #[serde(rename = "s3_head")]
+    S3Head,
+    #[serde(rename = "s3_put")]
+    S3Put,
     #[serde(untagged)]
     Unknown(String),
 }

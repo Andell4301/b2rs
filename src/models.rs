@@ -14,6 +14,31 @@ where
     Ok(opt.unwrap_or_default())
 }
 
+// The upload and copy schemas use strings for contentLength. File listings
+// also show quoted timestamps. Keep the public fields numeric in both cases.
+fn optional_file_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Number {
+        Integer(i64),
+        Text(String),
+    }
+    match Option::<Number>::deserialize(deserializer)? {
+        Some(Number::Integer(n)) => Ok(Some(n)),
+        Some(Number::Text(s)) => s.parse().map(Some).map_err(serde::de::Error::custom),
+        None => Ok(None),
+    }
+}
+
+fn file_length<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    // Unfinished large files can report a null length instead of zero.
+    Ok(optional_file_number(deserializer)?.unwrap_or_default())
+}
+
+fn upload_timestamp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    optional_file_number(deserializer)?.ok_or_else(|| serde::de::Error::custom("missing upload timestamp"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllowedBucket {
@@ -147,6 +172,7 @@ pub struct FileLockConfiguration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSideEncryptionValue {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub algorithm: Option<String>,
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -323,6 +349,7 @@ pub struct UpdateBucketRequest {
 #[serde(rename_all = "camelCase")]
 pub struct FileRetentionValue {
     pub mode: Option<FileRetentionMode>,
+    #[serde(default, deserialize_with = "optional_file_number", skip_serializing_if = "Option::is_none")]
     pub retain_until_timestamp: Option<i64>,
 }
 
@@ -346,10 +373,12 @@ pub struct FileVersion {
     pub account_id: String,
     pub action: FileAction,
     pub bucket_id: String,
+    #[serde(deserialize_with = "file_length")]
     pub content_length: i64,
     #[serde(default, deserialize_with = "null_as_default")]
     pub file_info: HashMap<String, Value>,
     pub file_name: String,
+    #[serde(deserialize_with = "upload_timestamp")]
     pub upload_timestamp: i64,
     pub content_sha1: Option<String>,
     pub content_md5: Option<String>,
@@ -367,7 +396,7 @@ pub struct FileListResponse {
     #[serde(default, deserialize_with = "null_as_default")]
     pub files: Vec<FileVersion>,
     pub next_file_name: Option<String>, // both list_file_names and list_file_versions
-    pub next_file_id: Option<String>,   // only for list_file_versions endpoint
+    pub next_file_id: Option<String>,   // list_file_versions and list_unfinished_large_files
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -435,19 +464,72 @@ pub struct BucketEventNotificationTargetConfiguration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "NotificationRuleWire", into = "NotificationRuleWire")]
 pub struct BucketEventNotificationRule {
     pub name: String,
     pub event_types: Vec<String>,
     pub object_name_prefix: String,
     pub is_enabled: bool,
     pub target_configuration: BucketEventNotificationTargetConfiguration,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub is_suspended: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub suspension_reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_events_per_batch: Option<i32>,
+}
+
+// Keep the existing public rule field while placing the batch size inside the webhook target on the wire.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationTargetWire {
+    #[serde(flatten)]
+    target: BucketEventNotificationTargetConfiguration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_events_per_batch: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotificationRuleWire {
+    name: String,
+    event_types: Vec<String>,
+    object_name_prefix: String,
+    is_enabled: bool,
+    target_configuration: NotificationTargetWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_suspended: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspension_reason: Option<String>,
+    #[serde(skip_serializing)]
+    max_events_per_batch: Option<i32>,
+}
+
+impl From<NotificationRuleWire> for BucketEventNotificationRule {
+    fn from(rule: NotificationRuleWire) -> Self {
+        Self {
+            name: rule.name,
+            event_types: rule.event_types,
+            object_name_prefix: rule.object_name_prefix,
+            is_enabled: rule.is_enabled,
+            target_configuration: rule.target_configuration.target,
+            is_suspended: rule.is_suspended,
+            suspension_reason: rule.suspension_reason,
+            max_events_per_batch: rule.target_configuration.max_events_per_batch.or(rule.max_events_per_batch),
+        }
+    }
+}
+
+impl From<BucketEventNotificationRule> for NotificationRuleWire {
+    fn from(rule: BucketEventNotificationRule) -> Self {
+        Self {
+            name: rule.name,
+            event_types: rule.event_types,
+            object_name_prefix: rule.object_name_prefix,
+            is_enabled: rule.is_enabled,
+            target_configuration: NotificationTargetWire { target: rule.target_configuration, max_events_per_batch: rule.max_events_per_batch },
+            is_suspended: rule.is_suspended,
+            suspension_reason: rule.suspension_reason,
+            max_events_per_batch: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -710,4 +792,47 @@ pub struct UpdateFileRetentionRequest {
     pub file_retention: FileRetentionValue,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bypass_governance: Option<bool>,
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn webhook_batch_size() {
+        let value = json!({
+            "name": "uploads",
+            "eventTypes": ["b2:ObjectCreated:*"],
+            "isEnabled": true,
+            "objectNamePrefix": "",
+            "targetConfiguration": {
+                "targetType": "webhook",
+                "url": "https://example.com/events",
+                "maxEventsPerBatch": 25
+            }
+        });
+        let mut rule: BucketEventNotificationRule = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(rule.max_events_per_batch, Some(25));
+        assert_eq!(serde_json::to_value(&rule).unwrap(), value);
+
+        rule.max_events_per_batch = None;
+        let mut legacy = serde_json::to_value(&rule).unwrap();
+        assert!(legacy["targetConfiguration"].get("maxEventsPerBatch").is_none());
+        legacy["maxEventsPerBatch"] = json!(25);
+        let parsed: BucketEventNotificationRule = serde_json::from_value(legacy).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+
+    #[test]
+    fn s3_cors_operations() {
+        let ops = vec![CORSRuleOperation::S3Delete, CORSRuleOperation::S3Get, CORSRuleOperation::S3Head, CORSRuleOperation::S3Put];
+        assert_eq!(serde_json::to_value(&ops).unwrap(), json!(["s3_delete", "s3_get", "s3_head", "s3_put"]));
+    }
+
+    #[test]
+    fn reset_default_encryption() {
+        let reset = ServerSideEncryptionValue { mode: None, algorithm: None, customer_key: None, customer_key_md5: None };
+        assert_eq!(serde_json::to_value(reset).unwrap(), json!({"mode": null}));
+    }
 }

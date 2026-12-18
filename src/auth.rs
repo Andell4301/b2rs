@@ -1,4 +1,4 @@
-use crate::constants::DEFAULT_API_VERSION;
+use crate::constants::{DEFAULT_API_VERSION, USER_AGENT};
 use crate::enums::Capability;
 use crate::error::{B2Error, B2Result, raise_if_error};
 use crate::models::{AllowedBucket, AuthorizeAccountResponse};
@@ -127,7 +127,7 @@ impl B2Auth {
         let client = match client {
             Some(c) => c,
             None => {
-                owned = Client::builder().timeout(std::time::Duration::from_secs(300)).build()?;
+                owned = Client::builder().timeout(std::time::Duration::from_secs(300)).user_agent(USER_AGENT).build()?;
                 &owned
             }
         };
@@ -152,5 +152,103 @@ impl B2Auth {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{B2Client, BucketOptions, DownloadOptions, UpdateBucketOptions};
+    use futures_util::FutureExt;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn account_operations_wait_for_initial_authorization() {
+        let client = B2Client::new(B2Auth::new("id".into(), "key".into(), None)).unwrap();
+        // Simulate an in-flight authorization. Each operation should wait for it
+        // instead of immediately failing with NotYetAuthorized.
+        let _guard = client.auth.state.authorize_lock.lock().await;
+        assert!(client.list_keys(None, None).now_or_never().is_none());
+        assert!(client.create_key("reader", vec![Capability::ReadFiles], None, None, None).now_or_never().is_none());
+        assert!(client.create_bucket("bucket", false, BucketOptions::new()).now_or_never().is_none());
+        assert!(client.update_bucket("id", UpdateBucketOptions::new()).now_or_never().is_none());
+        assert!(client.delete_bucket("id").now_or_never().is_none());
+    }
+
+    fn v4_auth() -> AuthorizeAccountResponse {
+        serde_json::from_value(json!({
+            "accountId": "account",
+            "authorizationToken": "token",
+            "apiInfo": {"storageApi": {
+                "absoluteMinimumPartSize": 5000000,
+                "recommendedPartSize": 100000000,
+                "apiUrl": "https://api.example.com",
+                "downloadUrl": "https://download.example.com",
+                "s3ApiUrl": "https://s3.example.com",
+                "allowed": {
+                    "buckets": [{"id": "first", "name": "photos"}, {"id": "second", "name": null}],
+                    "capabilities": ["readFiles", "readBucketLogging"],
+                    "namePrefix": "public/"
+                }
+            }}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn v4_multi_bucket_restrictions() {
+        let allowed = v4_auth().api_info.storage_api.allowed_restrictions;
+        assert_eq!(allowed.buckets[0].name.as_deref(), Some("photos"));
+        assert_eq!(allowed.buckets[1].id, "second");
+        assert_eq!(allowed.buckets[1].name, None);
+        assert_eq!(allowed.capabilities, [Capability::ReadFiles, Capability::ReadBucketLogging]);
+        assert_eq!(allowed.name_prefix.as_deref(), Some("public/"));
+    }
+
+    #[tokio::test]
+    async fn head_replays_with_refreshed_account_token_but_keeps_scoped_token() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth = B2Auth::new("id".into(), "key".into(), None);
+        let mut cached = v4_auth();
+        cached.api_info.storage_api.download_url = format!("http://{}", listener.local_addr().unwrap());
+        *auth.state.auth.lock().await = Some(cached);
+        let mut client = B2Client::new_with_timeout(auth.clone(), std::time::Duration::from_secs(3)).unwrap();
+        client.max_retries = 0;
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in ["401 Unauthorized", "200 OK", "401 Unauthorized"] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(stream.read_line(&mut request).await.unwrap() > 0);
+                }
+                requests.push(request);
+                // A concurrent request has already refreshed the account token and download URL.
+                if requests.len() == 1 {
+                    let mut guard = auth.state.auth.lock().await;
+                    let refreshed = guard.as_mut().unwrap();
+                    refreshed.authorization_token = "fresh".into();
+                    refreshed.api_info.storage_api.download_url.push_str("/new");
+                }
+                stream.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let mut options = DownloadOptions { b2_content_language: Some("en".into()), ..Default::default() };
+        client.head_file_by_id("id", options.clone()).await.unwrap();
+        options.download_auth_token = Some("scoped".into());
+        let err = client.head_file_by_name("bucket", "file + name", options).await.unwrap_err();
+        assert_eq!(err.api().unwrap().status, 401);
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("HEAD /b2api/v4/b2_download_file_by_id?b2ContentLanguage=en&fileId=id "));
+        assert!(requests[0].contains("authorization: token\r\n"));
+        assert!(requests[1].starts_with("HEAD /new/b2api/v4/b2_download_file_by_id?"));
+        assert!(requests[1].contains("authorization: fresh\r\n"));
+        assert!(requests[2].starts_with("HEAD /new/file/bucket/file%20%2B%20name?b2ContentLanguage=en "));
+        assert!(requests[2].contains("authorization: scoped\r\n"));
     }
 }
